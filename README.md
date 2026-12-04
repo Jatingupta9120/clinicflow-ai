@@ -6,8 +6,10 @@ run on AWS (Bedrock, DynamoDB, S3, Lambda, ECS Fargate, API Gateway, CloudWatch)
 
 > Greenfield Family Clinic and its doctors are fictional. This is a demo, not a medical device.
 
-**Status:** runs and is tested locally. The free setup (Groq, Gemini, Neon) has been tried from a laptop;
-the web app is not hosted yet. The AWS templates pass `cfn-lint` but **have never been deployed**, and no
+**Live demo:** https://clinicflow-ai-liart.vercel.app (asks for a demo password; the first request after
+a quiet spell can take about a minute while the free server wakes).
+
+**Status:** hosted on free tiers (Vercel, Render, Neon, Groq, Gemini) and tested locally. The AWS templates pass `cfn-lint` but **have never been deployed**, and no
 call has been made to real Bedrock.
 
 ## Architecture
@@ -121,7 +123,7 @@ a VPC link and Cloud Map instead.
 
 ## Deploy for free (no AWS)
 
-The same app on free tiers. **Groq, Gemini and Neon have been tried; Render and Vercel have not.** Check
+The same app on free tiers. **This is how the live demo runs.** Check
 each provider's current limits; they change, and a chat turn makes several model calls. Use only
 fictional data.
 
