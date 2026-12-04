@@ -159,7 +159,11 @@ def main() -> int:
         status = f"FAIL {failed}" if failed else "pass"
         print(f"[{index}/{len(cases)}] {case['id']}: {status}", flush=True)
 
-    model = settings.bedrock_model_id if settings.llm_provider == "bedrock" else settings.ollama_model
+    model = {
+        "bedrock": settings.bedrock_model_id,
+        "groq": settings.groq_model,
+        "gemini": settings.gemini_model,
+    }.get(settings.llm_provider, settings.ollama_model)
     passed_cases = sum(all(r["checks"].values()) for r in records)
     tokens = (
         sum(r["usage"].get("input_tokens", 0) for r in records),

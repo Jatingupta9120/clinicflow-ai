@@ -43,7 +43,8 @@ export default function App() {
       if (cause.message.includes("API key")) setNeedsKey(true);
       else forgetPatient();
     }
-    setError(cause instanceof Error ? cause.message : "Something went wrong.");
+    const text = cause instanceof Error ? cause.message : "Something went wrong.";
+    setError(text.includes("API key") ? "Enter the demo password (not a Groq or Gemini key)." : text);
   }, []);
 
   const refresh = useCallback(async () => {
@@ -102,7 +103,9 @@ export default function App() {
 
   function saveKey(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setApiKey(String(new FormData(event.currentTarget).get("key") ?? ""));
+    // Forgive pasted spaces, quotes or the whole "API_KEY=..." line.
+    const typed = String(new FormData(event.currentTarget).get("key") ?? "");
+    setApiKey(typed.trim().replace(/^API_KEY=/, "").replace(/^["']|["']$/g, ""));
     setNeedsKey(false);
     void refresh();
   }
@@ -176,7 +179,7 @@ export default function App() {
         )}
         {needsKey ? (
           <form className="composer" onSubmit={saveKey}>
-            <input name="key" type="password" aria-label="API key" placeholder="Demo API key" required />
+            <input name="key" type="password" aria-label="Demo password" placeholder="Demo password" required />
             <button type="submit">Save key</button>
           </form>
         ) : (

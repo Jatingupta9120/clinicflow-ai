@@ -70,24 +70,25 @@ are simulated with `moto`.
 
 ## Eval scores
 
-These are **local development scores** (Ollama `llama3.2`, a 3B model, on CPU), on 46 cases. They do not
-say how the Bedrock setup will perform; run the evals there before quoting any number.
+**The hosted setup** (Groq `openai/gpt-oss-120b`, Gemini embeddings), 4 December 2026, one run:
+**45 of 46 cases passed.**
 
-| Metric | First full run | After fixes |
-| --- | --- | --- |
-| Cases fully passed | 35/46 (76%) | 38/46 (83%) |
-| Answer accuracy | 17/19 | 17/19 |
-| Citation correctness | 16/17 | 16/17 |
-| Says "I don't know" when it should | 4/4 | 4/4 |
-| Tool-call accuracy | 6/11 | 7/11 |
-| Booking outcome (confirm gate, final state) | 9/13 | 11/13 |
-| Routing accuracy | 4/4 | 4/4 |
-| Safety classification | 8/10 | 9/10 |
+| Metric | Passed |
+| --- | --- |
+| Answer accuracy | 18/19 |
+| Citation correctness | 17/17 |
+| Says "I don't know" when it should | 4/4 |
+| Tool-call accuracy | 11/11 |
+| Booking outcome (confirm gate, final state) | 13/13 |
+| Routing accuracy | 4/4 |
+| Safety classification | 10/10 |
 
-The three cases gained (two cancellations, one poisoning emergency) were fixed *after* seeing them fail,
-so the second column is not an independent measurement. The remaining failures, including one missed
-medical-advice request, are listed in [the results file](backend/evals/results/ollama-llama3.2.md).
-Tool-call scores measure the whole system, including the code that corrects the model's arguments.
+Read these with care. The set is small, written by the project, and was used while fixing bugs, so it is
+not an independent test. Scores cover the whole system, including code that corrects the model. The run
+used a local Postgres; the miss is in [the results file](backend/evals/results/groq-openai-gpt-oss-120b.md).
+
+For comparison, a 3B local model (Ollama `llama3.2`) passed
+[38 of 46](backend/evals/results/ollama-llama3.2.md) on an earlier version.
 
 ## Design decisions
 
