@@ -1,4 +1,6 @@
 fastapi>=0.115
+# 1.46 breaks every FastAPI request (get_logger signature). Lift once fixed upstream.
+opentelemetry-api<1.46
 uvicorn[standard]>=0.30
 pydantic>=2.8
 langgraph>=0.6
