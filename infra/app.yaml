@@ -1,0 +1,417 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  ClinicFlow AI: API Gateway -> ECS Fargate, S3 -> Lambda ingestion, DynamoDB, CloudWatch.
+  No load balancer: API Gateway reaches the task through a VPC link and Cloud Map, so
+  nothing bills by the hour except running tasks.
+
+Parameters:
+  VpcId: {Type: "AWS::EC2::VPC::Id"}
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Two or more public subnets (the default VPC's are fine)
+  BackendImage: {Type: String}
+  IngestionImage: {Type: String}
+  DesiredCount: {Type: Number, Default: 1, MinValue: 0, MaxValue: 4}
+  BedrockModelId: {Type: String, Default: global.anthropic.claude-opus-4-6-v1}
+  BedrockBaseModelId:
+    Type: String
+    Default: anthropic.claude-opus-4-6-v1
+    Description: The same model without its inference-profile prefix, for IAM
+  EmbeddingModelId: {Type: String, Default: "amazon.titan-embed-text-v2:0"}
+  DatabaseUrlParameter: {Type: String, Default: /clinicflow/database-url}
+  AppSecretParameter: {Type: String, Default: /clinicflow/app-secret}
+  ApiKeyParameter: {Type: String, Default: /clinicflow/api-key}
+  CorsOrigins: {Type: String, Default: "http://localhost:5173"}
+  AlarmEmail: {Type: String, Default: ""}
+
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+
+Resources:
+  # ---------- data ----------
+  SessionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: clinicflow-sessions
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: session_id, AttributeType: S}]
+      KeySchema: [{AttributeName: session_id, KeyType: HASH}]
+      TimeToLiveSpecification: {AttributeName: expires_at, Enabled: true}
+
+  PatientsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: clinicflow-patients
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: patient_id, AttributeType: S}]
+      KeySchema: [{AttributeName: patient_id, KeyType: HASH}]
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+
+  AppointmentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: clinicflow-appointments
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: appointment_id, AttributeType: S}
+        - {AttributeName: patient_id, AttributeType: S}
+      KeySchema: [{AttributeName: appointment_id, KeyType: HASH}]
+      GlobalSecondaryIndexes:
+        - IndexName: patient_id-index
+          KeySchema: [{AttributeName: patient_id, KeyType: HASH}]
+          Projection: {ProjectionType: ALL}
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+
+  EscalationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: clinicflow-escalations
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: escalation_id, AttributeType: S}]
+      KeySchema: [{AttributeName: escalation_id, KeyType: HASH}]
+
+  # ---------- ingestion ----------
+  IngestionLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: /aws/lambda/clinicflow-ingestion, RetentionInDays: 14}
+
+  IngestionDeadLetters:
+    Type: AWS::SQS::Queue
+    Properties: {QueueName: clinicflow-ingestion-dlq, MessageRetentionPeriod: 1209600}
+
+  IngestionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub clinicflow-app-ingestion-${AWS::Region}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}
+      Policies:
+        - PolicyName: ingestion
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ["logs:CreateLogStream", "logs:PutLogEvents"]
+                Resource: !GetAtt IngestionLogs.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::clinicflow-docs-${AWS::AccountId}-${AWS::Region}/*
+              # Lets a missing key come back as NoSuchKey rather than AccessDenied.
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:${AWS::Partition}:s3:::clinicflow-docs-${AWS::AccountId}-${AWS::Region}
+              - Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DatabaseUrlParameter}
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt IngestionDeadLetters.Arn
+
+  IngestionFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: IngestionLogs
+    Properties:
+      FunctionName: clinicflow-ingestion
+      PackageType: Image
+      Code: {ImageUri: !Ref IngestionImage}
+      Role: !GetAtt IngestionRole.Arn
+      Timeout: 300
+      MemorySize: 1024
+      DeadLetterConfig: {TargetArn: !GetAtt IngestionDeadLetters.Arn}
+      Environment:
+        Variables:
+          APP_ENV: prod
+          EMBEDDING_PROVIDER: bedrock
+          BEDROCK_EMBEDDING_MODEL_ID: !Ref EmbeddingModelId
+          DATABASE_URL_PARAMETER: !Ref DatabaseUrlParameter
+
+  IngestionInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref IngestionFunction
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub arn:${AWS::Partition}:s3:::clinicflow-docs-${AWS::AccountId}-${AWS::Region}
+
+  DocumentsBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: IngestionInvokePermission
+    Properties:
+      BucketName: !Sub clinicflow-docs-${AWS::AccountId}-${AWS::Region}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - {Event: "s3:ObjectCreated:*", Function: !GetAtt IngestionFunction.Arn, Filter: {S3Key: {Rules: [{Name: suffix, Value: .pdf}]}}}
+          - {Event: "s3:ObjectCreated:*", Function: !GetAtt IngestionFunction.Arn, Filter: {S3Key: {Rules: [{Name: suffix, Value: .md}]}}}
+          - {Event: "s3:ObjectCreated:*", Function: !GetAtt IngestionFunction.Arn, Filter: {S3Key: {Rules: [{Name: suffix, Value: .txt}]}}}
+          - {Event: "s3:ObjectRemoved:*", Function: !GetAtt IngestionFunction.Arn, Filter: {S3Key: {Rules: [{Name: suffix, Value: .pdf}]}}}
+          - {Event: "s3:ObjectRemoved:*", Function: !GetAtt IngestionFunction.Arn, Filter: {S3Key: {Rules: [{Name: suffix, Value: .md}]}}}
+          - {Event: "s3:ObjectRemoved:*", Function: !GetAtt IngestionFunction.Arn, Filter: {S3Key: {Rules: [{Name: suffix, Value: .txt}]}}}
+
+  # ---------- network ----------
+  VpcLinkSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: API Gateway VPC link
+      VpcId: !Ref VpcId
+
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Only the API Gateway VPC link may reach the task
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 8000, ToPort: 8000, SourceSecurityGroupId: !GetAtt VpcLinkSecurityGroup.GroupId}
+
+  Namespace:
+    Type: AWS::ServiceDiscovery::PrivateDnsNamespace
+    Properties: {Name: clinicflow.internal, Vpc: !Ref VpcId}
+
+  Discovery:
+    Type: AWS::ServiceDiscovery::Service
+    Properties:
+      Name: backend
+      NamespaceId: !Ref Namespace
+      DnsConfig: {DnsRecords: [{Type: SRV, TTL: 10}]}
+      HealthCheckCustomConfig: {FailureThreshold: 1}
+
+  # ---------- backend ----------
+  BackendLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: /ecs/clinicflow-backend, RetentionInDays: 14}
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub clinicflow-app-execution-${AWS::Region}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: "sts:AssumeRole"}
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameters
+                Resource:
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DatabaseUrlParameter}
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${AppSecretParameter}
+                  - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ApiKeyParameter}
+
+  # What the running application may do: call two models and use four tables. Nothing else.
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub clinicflow-app-task-${AWS::Region}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: "sts:AssumeRole"}
+      Policies:
+        - PolicyName: app
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource:
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModelId}
+                  # A cross-region profile also needs the model in whichever region serves it.
+                  - !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/${BedrockBaseModelId}
+                  - !Sub arn:${AWS::Partition}:bedrock:::foundation-model/${BedrockBaseModelId}
+                  - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                Resource:
+                  - !GetAtt SessionsTable.Arn
+                  - !GetAtt PatientsTable.Arn
+                  - !GetAtt AppointmentsTable.Arn
+                  - !Sub ${AppointmentsTable.Arn}/index/*
+                  - !GetAtt EscalationsTable.Arn
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties: {ClusterName: clinicflow}
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    UpdateReplacePolicy: Retain  # keep old revisions so rollback is one command
+    DeletionPolicy: Retain
+    Properties:
+      Family: clinicflow-backend
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "512"
+      Memory: "1024"
+      RuntimePlatform: {CpuArchitecture: X86_64, OperatingSystemFamily: LINUX}
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ContainerDefinitions:
+        - Name: backend
+          Image: !Ref BackendImage
+          PortMappings: [{ContainerPort: 8000}]
+          Environment:
+            - {Name: APP_ENV, Value: prod}
+            - {Name: AWS_REGION, Value: !Ref "AWS::Region"}
+            - {Name: LLM_PROVIDER, Value: bedrock}
+            - {Name: EMBEDDING_PROVIDER, Value: bedrock}
+            - {Name: BEDROCK_MODEL_ID, Value: !Ref BedrockModelId}
+            - {Name: BEDROCK_EMBEDDING_MODEL_ID, Value: !Ref EmbeddingModelId}
+            - {Name: CORS_ORIGINS, Value: !Ref CorsOrigins}
+            - {Name: CLIENT_IP_HEADER, Value: x-real-ip}
+          Secrets:
+            - {Name: DATABASE_URL, ValueFrom: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DatabaseUrlParameter}"}
+            - {Name: APP_SECRET, ValueFrom: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${AppSecretParameter}"}
+            - {Name: API_KEY, ValueFrom: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ApiKeyParameter}"}
+          HealthCheck:
+            Command:
+              - CMD
+              - python
+              - -c
+              - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+            Interval: 15
+            Retries: 3
+            StartPeriod: 30
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref BackendLogs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: backend
+
+  Service:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: clinicflow-backend
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref TaskDefinition
+      LaunchType: FARGATE
+      DesiredCount: !Ref DesiredCount
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED  # outbound only (no NAT gateway); inbound is limited by the group
+          SecurityGroups: [!GetAtt TaskSecurityGroup.GroupId]
+          Subnets: !Ref SubnetIds
+      ServiceRegistries:
+        - {RegistryArn: !GetAtt Discovery.Arn, ContainerName: backend, ContainerPort: 8000}
+
+  # ---------- public API ----------
+  Api:
+    Type: AWS::ApiGatewayV2::Api
+    Properties: {Name: clinicflow, ProtocolType: HTTP}
+
+  VpcLink:
+    Type: AWS::ApiGatewayV2::VpcLink
+    Properties:
+      Name: clinicflow
+      SubnetIds: !Ref SubnetIds
+      SecurityGroupIds: [!GetAtt VpcLinkSecurityGroup.GroupId]
+
+  Integration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      ConnectionType: VPC_LINK
+      ConnectionId: !Ref VpcLink
+      IntegrationUri: !GetAtt Discovery.Arn
+      PayloadFormatVersion: "1.0"
+      TimeoutInMillis: 30000
+      RequestParameters:
+        overwrite:header.x-real-ip: $context.identity.sourceIp
+
+  Route:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: $default
+      Target: !Sub integrations/${Integration}
+
+  Stage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref Api
+      StageName: $default
+      AutoDeploy: true
+      # A hard ceiling on how fast anyone can spend Bedrock tokens.
+      DefaultRouteSettings: {ThrottlingBurstLimit: 10, ThrottlingRateLimit: 5}
+
+  # ---------- observability ----------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties: {TopicName: clinicflow-alarms}
+
+  AlarmSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties: {TopicArn: !Ref AlarmTopic, Protocol: email, Endpoint: !Ref AlarmEmail}
+
+  ErrorRateAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: clinicflow-error-rate
+      AlarmDescription: More than 5% of chat requests failed
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 5
+      EvaluationPeriods: 1
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      Metrics:
+        - {Id: rate, Expression: "100 * errors / requests", Label: Error rate (%)}
+        - Id: errors
+          ReturnData: false
+          MetricStat:
+            Period: 300
+            Stat: Sum
+            Metric: {Namespace: ClinicFlow, MetricName: RequestErrors, Dimensions: [{Name: Service, Value: backend}]}
+        - Id: requests
+          ReturnData: false
+          MetricStat:
+            Period: 300
+            Stat: Sum
+            Metric: {Namespace: ClinicFlow, MetricName: Requests, Dimensions: [{Name: Service, Value: backend}]}
+
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: clinicflow
+      DashboardBody: !Sub |
+        {"widgets":[
+        {"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{"title":"Requests and errors","region":"${AWS::Region}","stat":"Sum","metrics":[["ClinicFlow","Requests","Service","backend"],[".","RequestErrors",".","."],[".","ToolErrors",".","."]]}},
+        {"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{"title":"Latency (ms)","region":"${AWS::Region}","metrics":[["ClinicFlow","LatencyMs","Service","backend",{"stat":"p50"}],["...",{"stat":"p95"}]]}},
+        {"type":"metric","x":0,"y":6,"width":12,"height":6,"properties":{"title":"Tokens","region":"${AWS::Region}","stat":"Sum","metrics":[["ClinicFlow","InputTokens","Service","backend"],[".","OutputTokens",".","."]]}},
+        {"type":"metric","x":12,"y":6,"width":12,"height":6,"properties":{"title":"Ingestion","region":"${AWS::Region}","stat":"Sum","metrics":[["ClinicFlow","IngestedDocuments","Service","ingestion"],[".","IngestErrors",".","."]]}}
+        ]}
+
+Outputs:
+  ApiUrl: {Value: !GetAtt Api.ApiEndpoint}
+  DocumentsBucketName: {Value: !Ref DocumentsBucket}
+  ClusterName: {Value: !Ref Cluster}
+  ServiceName: {Value: !GetAtt Service.Name}

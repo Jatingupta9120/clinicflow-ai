@@ -1,0 +1,24 @@
+# Free-hosting replacement for S3 -> Lambda: push a document, it becomes searchable.
+name: ingest-docs
+on:
+  push:
+    branches: [main]
+    paths: ["sample_docs/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ingest:
+    if: vars.FREE_HOSTING == 'true'
+    runs-on: ubuntu-latest
+    env:
+      EMBEDDING_PROVIDER: gemini
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.13"}
+      - run: pip install -r backend/requirements.txt
+      - run: python -m app.ingest ../sample_docs
+        working-directory: backend

@@ -1,0 +1,133 @@
+name: ci-deploy
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to (re)deploy, e.g. v1.0.0. Use an older tag to roll back.
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env: {POSTGRES_USER: clinic, POSTGRES_PASSWORD: clinic, POSTGRES_DB: clinic_test}
+        ports: ["5433:5432"]
+        options: >-
+          --health-cmd "pg_isready -U clinic -d clinic_test" --health-interval 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: "${{ inputs.tag || github.ref }}"}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.13", cache: pip, cache-dependency-path: backend/requirements*.txt}
+      - run: pip install -r backend/requirements-dev.txt
+      - run: ruff check . && ruff format --check .
+      - run: pytest -q backend/tests
+      - run: python backend/evals/run_evals.py --rules-only
+      - run: cfn-lint infra/*.yaml
+      - uses: actions/setup-node@v4
+        with: {node-version: 22, cache: npm, cache-dependency-path: frontend/package-lock.json}
+      - run: npm ci && npm run build
+        working-directory: frontend
+
+  deploy:
+    # AWS release only; skipped unless the AWS variables exist (free hosting uses render.yaml).
+    if: >-
+      vars.AWS_DEPLOY_ROLE_ARN != '' &&
+      (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+    needs: test
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency: {group: production, cancel-in-progress: false}
+    permissions:
+      contents: read
+      id-token: write # OIDC: no long-lived AWS keys in GitHub
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env: {POSTGRES_USER: clinic, POSTGRES_PASSWORD: clinic, POSTGRES_DB: clinic}
+        ports: ["5433:5432"]
+        options: >-
+          --health-cmd "pg_isready -U clinic -d clinic" --health-interval 3s --health-retries 20
+      dynamodb:
+        image: amazon/dynamodb-local:latest
+        ports: ["8001:8000"]
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: "${{ env.TAG }}"}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+
+      - name: Check whether this release was already built
+        id: image
+        run: |
+          if aws ecr describe-images --repository-name clinicflow-backend --image-ids imageTag="$TAG" >/dev/null 2>&1 &&
+             aws ecr describe-images --repository-name clinicflow-ingestion --image-ids imageTag="$TAG" >/dev/null 2>&1
+          then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
+
+      - uses: actions/setup-python@v5
+        if: steps.image.outputs.exists == 'false'
+        with: {python-version: "3.13", cache: pip, cache-dependency-path: backend/requirements*.txt}
+      - name: Evals on Bedrock (gate the release)
+        if: steps.image.outputs.exists == 'false'
+        env:
+          LLM_PROVIDER: bedrock
+          EMBEDDING_PROVIDER: bedrock
+          BEDROCK_MODEL_ID: ${{ vars.BEDROCK_MODEL_ID || 'global.anthropic.claude-opus-4-6-v1' }}
+          DATABASE_URL: postgresql://clinic:clinic@localhost:5433/clinic
+          DYNAMODB_ENDPOINT_URL: http://localhost:8001
+        run: |
+          pip install -r backend/requirements.txt
+          python backend/evals/run_evals.py --fail-under "${{ vars.EVAL_MIN || '0.85' }}"
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.image.outputs.exists == 'false'
+        with: {name: eval-results, path: backend/evals/results, if-no-files-found: ignore}
+
+      - name: Build and push images
+        if: steps.image.outputs.exists == 'false'
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          # --provenance=false: Lambda needs a plain image manifest.
+          docker build --provenance=false -t "$REGISTRY/clinicflow-backend:$TAG" backend
+          docker build --provenance=false -t "$REGISTRY/clinicflow-ingestion:$TAG" -f ingestion/Dockerfile .
+          docker push "$REGISTRY/clinicflow-backend:$TAG"
+          docker push "$REGISTRY/clinicflow-ingestion:$TAG"
+
+      - name: Deploy
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          aws cloudformation deploy \
+            --stack-name clinicflow-app \
+            --template-file infra/app.yaml \
+            --role-arn "${{ vars.AWS_CFN_ROLE_ARN }}" \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides \
+              VpcId="${{ vars.VPC_ID }}" \
+              SubnetIds="${{ vars.SUBNET_IDS }}" \
+              BackendImage="$REGISTRY/clinicflow-backend:$TAG" \
+              IngestionImage="$REGISTRY/clinicflow-ingestion:$TAG" \
+              DesiredCount="${{ vars.DESIRED_COUNT || '1' }}" \
+              BedrockModelId="${{ vars.BEDROCK_MODEL_ID || 'global.anthropic.claude-opus-4-6-v1' }}" \
+              BedrockBaseModelId="${{ vars.BEDROCK_BASE_MODEL_ID || 'anthropic.claude-opus-4-6-v1' }}" \
+              CorsOrigins="${{ vars.CORS_ORIGINS || 'http://localhost:5173' }}" \
+              AlarmEmail="${{ vars.ALARM_EMAIL }}"
+          aws cloudformation describe-stacks --stack-name clinicflow-app \
+            --query 'Stacks[0].Outputs' --output table

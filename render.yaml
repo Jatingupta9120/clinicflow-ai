@@ -1,0 +1,23 @@
+# Render Blueprint: free web service for the API. Secrets are typed into the dashboard.
+services:
+  - type: web
+    name: clinicflow-api
+    runtime: docker
+    plan: free
+    region: virginia # keep the API next to the database (Neon us-east-1)
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    healthCheckPath: /health
+    autoDeployTrigger: checksPass # deploy only after GitHub Actions is green
+    envVars:
+      - {key: PORT, value: "8000"}
+      - {key: APP_ENV, value: prod}
+      - {key: STORAGE, value: postgres}
+      - {key: LLM_PROVIDER, value: groq}
+      - {key: EMBEDDING_PROVIDER, value: gemini}
+      - {key: APP_SECRET, generateValue: true}
+      - {key: DATABASE_URL, sync: false}
+      - {key: GROQ_API_KEY, sync: false}
+      - {key: GEMINI_API_KEY, sync: false}
+      - {key: API_KEY, sync: false}
+      - {key: CORS_ORIGINS, sync: false}

@@ -1,0 +1,4 @@
+# boto3 ships with the Lambda runtime.
+psycopg[binary]>=3.2
+pypdf>=5.0
+tzdata
